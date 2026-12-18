@@ -1,0 +1,160 @@
+#!/usr/bin/python3
+"""Install a per-user UU display watcher. Run without sudo."""
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+LABEL = "io.github.maravetech.uu-display-switch"
+BASE = Path.home() / "Library/Application Support" / LABEL
+AGENT = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+BINARY = BASE / "switch"
+PROFILE = BASE / "profile.plist"
+DOMAIN = f"gui/{os.getuid()}"
+JOB = DOMAIN + "/" + LABEL
+CTL = "/bin/launchctl"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def loaded(job=JOB):
+    return subprocess.run([CTL, "print", job], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def build(folder):
+    source = Path(__file__).resolve().parent / "src/switch.m"
+    binary = folder / "switch"
+    subprocess.run(["/usr/bin/clang", "-Wall", "-Werror", "-O2", "-fobjc-arc",
+                    "-framework", "Foundation", "-framework", "CoreGraphics",
+                    "-framework", "IOKit", source, "-o", binary], check=True)
+    subprocess.run([binary, "test"], check=True)
+    return binary
+
+
+def probe(binary, hz):
+    output = subprocess.check_output([binary, "probe", hz], text=True)
+    return dict(pair.split("=", 1) for pair in output.split())
+
+
+def profile(data):
+    hz = {"60.00": "60", "100.00": "100"}.get(data["hz"])
+    require(data["uu"] == "0", "Disconnect UU first. Unknown signals also block setup.")
+    require(data["logical"] == data["pixels"] == "3440x1440" and hz,
+            "Start at 3440x1440 1x, 60 or 100 Hz.")
+    require(data["remote60"] == data.get("home" + hz) == "1",
+            "Both unscaled modes must be available.")
+    require(re.fullmatch(r"[a-f0-9]+-[a-f0-9]+-[a-f0-9]+", data["deviceKey"])
+            and re.fullmatch(r"[A-F0-9]{8}(-[A-F0-9]{4}){3}-[A-F0-9]{12}", data["screenID"]),
+            "Cannot identify a single screen.")
+    return [hz, data["deviceKey"], data["screenID"]]
+
+
+def describe(data):
+    print(" ".join(f"{k}={v}" for k, v in data.items()
+                   if k not in ("screenID", "deviceKey", "vendor", "model")))
+
+
+def job_config(args):
+    return dict(Label=LABEL, ProgramArguments=[str(BINARY), "watch", *args],
+                RunAtLoad=True, KeepAlive=True, ProcessType="Background",
+                ThrottleInterval=30, LimitLoadToSessionType="Aqua", Umask=0o077,
+                StandardOutPath=str(BASE / "session.log"),
+                StandardErrorPath=str(BASE / "errors.log"))
+
+
+def disable():
+    if AGENT.exists():
+        config = plistlib.loads(AGENT.read_bytes())
+        require(config.get("ProgramArguments", [])[:2] == [str(BINARY), "watch"]
+                and config.get("Label") == LABEL, "Unexpected LaunchAgent. Check manually.")
+    if loaded():
+        subprocess.run([CTL, "bootout", JOB], check=True)
+    require(not loaded(), "Agent still loaded. Check launchctl.")
+    if AGENT.exists():
+        AGENT.unlink()
+    print("Watcher disabled. Current mode unchanged.")
+
+
+def enable(folder, binary, args):
+    require(Path("/dev/console").stat().st_uid == os.getuid(), "Use the console account.")
+    require(not loaded() and not AGENT.exists(), "Already configured. Disable first.")
+    require(not loaded(DOMAIN + "/local.uu-ap16.display"), "Another UU watcher is active.")
+    require(Path("/Applications/UURemote.app/Contents/Helpers/UURemoteServer").is_file(),
+            "Expected UU helper not installed.")
+    BASE.mkdir(parents=True, exist_ok=True)
+    AGENT.parent.mkdir(parents=True, exist_ok=True)
+    if PROFILE.exists():
+        require(plistlib.loads(PROFILE.read_bytes()) == args,
+                "Saved screen or home mode differs. Review the local profile first.")
+    else:
+        with PROFILE.open("xb") as out:
+            plistlib.dump(args, out)
+    shutil.copy2(binary, BASE / "switch.new")
+    (BASE / "switch.new").replace(BINARY)
+    link = BASE / "displayplacer"
+    if link.is_symlink():
+        link.unlink()
+    link.symlink_to(os.readlink(folder / "displayplacer"))
+    with AGENT.open("xb") as out:
+        plistlib.dump(job_config(args), out)
+    try:
+        subprocess.run([CTL, "bootstrap", DOMAIN, AGENT], check=True)
+        require(loaded(), "Agent failed to load.")
+    except Exception:
+        disable()
+        raise
+    print("Enabled for this user. Check status after connecting and disconnecting.")
+
+
+def main(cmd):
+    os.umask(0o077)
+    require(os.getuid() != 0, "Do not use sudo.")
+    if cmd in ("disable", "restore"):
+        disable()
+        if cmd == "restore":
+            args = plistlib.loads(PROFILE.read_bytes())
+            subprocess.run([BINARY, "home", *args], check=True)
+        return
+    if cmd == "status":
+        print("loaded" if loaded() else "not loaded")
+        args = plistlib.loads(PROFILE.read_bytes())
+        data = probe(BINARY, args[0])
+        describe(data)
+        require(args[1:] == [data["deviceKey"], data["screenID"]], "Screen ID mismatch.")
+        return
+    require(cmd in ("test", "doctor", "enable"),
+            "Usage: ./uu-display [doctor|test|enable|status|disable|restore]")
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        binary = build(folder)
+        if cmd == "test":
+            return
+        tool = shutil.which("displayplacer", path="/opt/homebrew/bin:/usr/local/bin")
+        require(tool, "Install displayplacer with Homebrew first.")
+        (folder / "displayplacer").symlink_to(tool)
+        data = probe(binary, "60")
+        if data["hz"] == "100.00":
+            data = probe(binary, "100")
+        describe(data)
+        args = profile(data)
+        if cmd == "enable":
+            enable(folder, binary, args)
+        else:
+            print("Screen and modes ready. No changes made.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1] if len(sys.argv) == 2 else "doctor" if len(sys.argv) == 1 else "")
+    except (ValueError, OSError, KeyError, plistlib.InvalidFileException,
+            subprocess.CalledProcessError) as error:
+        sys.exit("Stopped: " + (error.output or "check screen and logs")
+                 if isinstance(error, subprocess.CalledProcessError) else "Stopped: " + str(error))
